@@ -59,7 +59,7 @@ POWER_RANGES = {
 }
 ENERGY_RANGES = {
     ('SUN2000', 'production'): (0, 120000),
-    ('DTSU666', 'import'): (0, 120000),
+    ('DTSU666', 'import'): (0, 960000),          # 40 kW grid connection x 24 h
     ('DTSU666', 'export'): (0, 120000),
     ('LUNA2000', 'currentDayCharge'): (0, 25000),
     ('LUNA2000', 'currentDayDischarge'): (0, 25000),

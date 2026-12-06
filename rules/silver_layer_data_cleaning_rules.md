@@ -141,10 +141,14 @@ The value reported by the edge gateway is not used.
 | Series | Valid range |
 |---|---|
 | `SUN2000` / `production` | 0 … 120 000 Wh |
-| `DTSU666` / `import` | 0 … 120 000 Wh |
+| `DTSU666` / `import` | 0 … 960 000 Wh |
 | `DTSU666` / `export` | 0 … 120 000 Wh |
 | `LUNA2000` / `currentDayCharge` | 0 … 25 000 Wh |
 | `LUNA2000` / `currentDayDischarge` | 0 … 25 000 Wh |
+
+The upper limit of `import` is the physical maximum for the 40 kW grid connection over 24 h. Large
+loads, such as electric driveway heating, can draw about 10 kW for many hours, so a limit based on
+typical consumption would reject valid readings and freeze the counter.
 
 Each counter is processed as follows:
 
