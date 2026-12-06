@@ -1,177 +1,183 @@
-![EMS Dashboard if Grafana](img/grafana_dashboard_full.JPG)
+![EMS Dashboard in Grafana](img/grafana_dashboard_full.JPG)
 
 # iot-ems-data-pipeline-v2
 
-End-to-end time-series data pipeline for IoT-based energy management: data ingestion, cleaning, aggregation, and analytics using InfluxDB 3 (SQL via `influxdb3-python`), Grafana, and Python.
+End-to-end time-series data pipeline for a residential Energy Management System (EMS): edge ingestion
+from a PV inverter, home battery and smart meter, data cleaning, hourly aggregation and financial
+analytics on **InfluxDB 3 (SQL)**, **Python**, **GitHub Actions** and **Grafana Cloud**.
 
-The primary business objective of this project was to build a **Digital Twin** simulating a 10kWh Energy Storage System (ESS) to calculate financial ROI, long-term energy self-sufficiency, and investment payback period under the G11 tariff framework in Poland.
+**Business objective:** measure the actual daily savings of a 10 kW PV installation coupled with a
+10 kWh battery, using real telemetry and dynamic energy market prices. v2 replaces the battery
+_simulation_ (Digital Twin) of [v1](https://github.com/stan-zolnierczyk/iot-ems-data-pipeline) with a
+physical battery and measured savings.
 
-## 🏗️ Core Architecture & Data Lineage
+👉 **Live Grafana dashboard: [https://stanzolnierczyk.grafana.net/public-dashboards/8944e607f33d4e4a9fdd7d765f767c40](https://stanzolnierczyk.grafana.net/public-dashboards/8944e607f33d4e4a9fdd7d765f767c40)**
 
-This project demonstrates a multi-layered data engineering pipeline applied to IoT streaming and batch-processed energy data. The architecture follows the **Medallion Architecture pattern (Bronze → Silver → Gold)**, enabling a clear separation between raw data ingestion, ETL processing, and Feature Engineering required for business insights.
+## ✨ Key features
+
+- **Medallion architecture** (Bronze → Silver → Gold) on InfluxDB 3 Cloud Serverless, queried with SQL.
+- **Physics-aware data cleaning:** range checks, spike and step filters, reset-aware daily counters,
+  gap-free 1-minute grid ([rules specification](rules/silver_layer_data_cleaning_rules.md)).
+- **Real savings:** self-consumed energy valued at the grid tariff, exported energy valued at 15-minute
+  market prices (RCE) according to Polish net-billing rules.
+- **Zero-cost stack:** serverless execution on GitHub Actions, free-tier cloud services, Git-tracked CSV
+  archive with unlimited retention.
+- **Idempotent, incremental ETL:** every run safely re-processes and overwrites its recent window.
+
+## 🏗️ Architecture
 
 ```mermaid
-graph TD
-    %% Definicja stylów i kolorów warstw
-    classDef edgeStyle fill:#ececff,stroke:#9370db,stroke-width:2px,color:#000;
-    classDef bronzeStyle fill:#ffd1b3,stroke:#ff6600,stroke-width:2px,color:#000;
-    classDef silverStyle fill:#e6f2ff,stroke:#0066cc,stroke-width:2px,color:#000;
-    classDef goldStyle fill:#ffffcc,stroke:#cca300,stroke-width:2px,color:#000;
-    classDef archiveStyle fill:#d9f2d9,stroke:#2d862d,stroke-width:2px,color:#000;
-    classDef vizStyle fill:#f2e6ff,stroke:#7a00cc,stroke-width:2px,color:#000;
+flowchart TD
+    subgraph EDGE["🏠 Edge (Grenton smart home)"]
+        DEV["Huawei SUN2000 inverter<br>LUNA2000 battery · DTSU666 meter"] -->|Modbus TCP| GW["Grenton GateModbus / GateHttp"]
+        WS["Elsner weather station"] --> GW
+    end
+    PSE["PSE public API<br>RCE market prices"]
 
-        %% WARSTWA EDGE
-        subgraph EDGE_LAYER ["🏠 Smart Home & Inverter Edge"]
-            D[Huawei SUN2000 + DTSU666] -->|Modbus TCP| GM[Grenton GateModbus]
-            GM --> GH[Grenton GateHttp <br> Transport Gateway]
-        end
-        class EDGE_LAYER,D,GM,GH edgeStyle;
+    subgraph BRONZE["🥉 Bronze · raw"]
+        B[("power · energy · battery_soc<br>irradiation · exported_energy_price")]
+    end
+    subgraph SILVER["🥈 Silver · clean, 1-minute grid"]
+        S[("power_clean · energy_clean<br>battery_soc_clean")]
+    end
+    subgraph GOLD["🥇 Gold · business metrics"]
+        G[("power_hourly · energy_hourly<br>battery_soc_hourly · savings_hourly")]
+    end
 
-        %% WARSTWA BRONZE
-        subgraph BRONZE_LAYER ["🥉 Bronze Layer (Raw Storage)"]
-            INF_B[(InfluxDB Cloud <br> database: EMS-2 <br> tables: power & energy)]
-        end
-        GH -->|HttpRequest via REST API <br> Over Internet <br> pushed in 1-minute Intervals| INF_B
-        class BRONZE_LAYER,INF_B bronzeStyle;
-
-        %% WARSTWA SILVER
-        subgraph SILVER_LAYER ["🥈 Silver Layer (Clean Data)"]
-            GHA_S[GitHub Actions <br> silver_layer.py] -->|InfluxDBClient3 (SQL)| INF_S[(InfluxDB Cloud <br> measurement: power_clean <br> & energy_clean)]
-        end
-        INF_B -->|YAML Trigger| GHA_S
-        class SILVER_LAYER,GHA_S,INF_S silverStyle;
-
-        %% WARSTWA GOLD
-        subgraph GOLD_LAYER ["🥇 Gold Layer (Business Analytics)"]
-            GHA_G1[GitHub Actions <br> gold_aggregator.py] -->|InfluxDBClient3 (SQL)| INF_G1[(InfluxDB Cloud <br> measurement: power_hourly <br> & energy_hourly)]
-            GHA_G2[GitHub Actions <br> gold_battery_sim.py] -->|InfluxDBClient3 (SQL)| INF_G2[(InfluxDB Cloud <br> measurement: battery_simulation)]
-        end
-        INF_S -->|YAML Trigger| GHA_G1
-        INF_S -->|YAML Trigger| GHA_G2
-        class GOLD_LAYER,GHA_G1,INF_G1,GHA_G2,INF_G2 goldStyle;
-
-        %% WARSTWA COLD STORAGE (ARCHIVE)
-        subgraph COLD_STORAGE ["💾 Long-Term Cold Storage"]
-            GHA_A[GitHub Actions <br> gold_daily_archive.py] -->|to_csv @Pandas| CSV[daily_ems_report.csv <br> Metrics & Savings in PLN]
-        end
-        INF_G1 -->|Daily Cron 00:05 UTC| GHA_A
-        INF_G2 -->|Daily Cron 00:05 UTC| GHA_A
-        class COLD_STORAGE,GHA_A,CSV archiveStyle;
-
-        %% WARSTWA PREZENTACJI
-        subgraph PRESENTATION ["📊 Insights & Visualizations"]
-            GRA[Grafana Cloud <br> EMS Dashboard]
-            REP[Reports & <br> ROI Analysis]
-        end
-        INF_S -->|Data Source: InfluxDB| GRA
-        INF_G1 -->|Data Source: InfluxDB| GRA
-        INF_G2 -->|Data Source: InfluxDB| GRA
-        CSV -->|Data Source: Infinity Plugin| GRA
-        CSV --> REP
-        class PRESENTATION,GRA,REP vizStyle;
+    GW -->|"HTTP POST, Line Protocol, every 60 s"| B
+    PSE -->|bronze_price_rce.py| B
+    B -->|silver_layer.py| S
+    S -->|"gold_aggregator.py<br>gold_energy_savings.py"| G
+    G -->|"gold_daily_archive.py (daily)"| CSV["💾 data/daily_ems_report.csv"]
+    G & S --> GRA["📊 Grafana Cloud"]
+    CSV -->|Infinity plugin| GRA
 ```
 
-## 🛠️ Detailed Pipeline Stage Breakdown
+All Python steps run on GitHub Actions: the ETL workflow every 5 minutes, the archive workflow daily.
 
-### 🥉 1. Bronze Layer (Edge Ingestion & Transport)
+## 🛠️ Pipeline stages
 
-- **Data Source & Polling:** Grenton GateModbus controller polls registers from the Huawei SUN2000 Inverter and DTSU666 Bidirectional Smart Meter via **Modbus TCP** every 60 seconds.
-- **Edge Processing:** Raw telemetry is mapped to Grenton user features (variables).
-- **Transport Gateway** Grenton GateHttp module dynamically handles authentication tokens, configures HTTP headers, formats payloads using InfluxDB Line Protocol, and and securely dispatches time-series data via **HTTP POST requests** directly to the InfluxDB Cloud REST API over the Internet.
-- **Data Integrity Principle:** No business logic, aggregation, or feature engineering is performed at the edge layer to preserve full traceability of raw data, following the principle: **"Raw Data is Immutable"**
+### 🥉 1. Bronze layer: ingestion
 
-### 🥈 2. Silver Layer (ETL Processing)
+- **Edge:** a Grenton GateModbus module reads the Huawei SUN2000 hybrid inverter, LUNA2000 battery and
+  DTSU666 bi-directional meter over **Modbus TCP**. Readings are range-checked at the edge (invalid
+  values, e.g. Huawei `0x7FFFFFFF` markers, keep the previous value). No business logic is applied, so
+  raw data stays traceable: **"raw data is immutable"**.
+- **Transport:** every 60 s a Grenton GateHttp script serialises the readings to InfluxDB Line Protocol
+  and sends them via HTTP POST to the InfluxDB 3 Cloud REST API (database `EMS-2`).
+- **Market prices:** `bronze_price_rce.py` fetches the 15-minute RCE prices (PLN/MWh, published a day
+  ahead) from the public PSE API into `exported_energy_price`.
 
-Automated Python ETL pipelines (`silver_layer.py`) are orchestrated using **GitHub Actions YAML workflows** to perform incremental cleaning, validation, and transformation of raw telemetry data.
+| Table                     | Series (`device` / `measurement_type`)                                                                                |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `power`                   | `SUN2000/activePower`, `SUN2000/peakPower`, `LUNA2000/chargeDischargePower`, `DTSU666/powerBalance`                   |
+| `energy` (daily counters) | `SUN2000/production`, `DTSU666/import`, `DTSU666/export`, `LUNA2000/currentDayCharge`, `LUNA2000/currentDayDischarge` |
+| `battery_soc`             | `LUNA2000/stateOfCharge`                                                                                              |
+| `irradiation`             | `ELSNER/irradiation`                                                                                                  |
+| `exported_energy_price`   | `PSE/rce`                                                                                                             |
 
-- **Incremental Loading**: Minimizes API compute costs by tracking the last successfully processed timestamp and fetches only newly ingested, unprocessed data. This approach also mitigates issues caused by irregular and non-deterministic GitHub Actions execution intervals.
-- **Domain-Aware Filtering**: Telemetry values are validated against hardware-specific operational boundaries derived from device specifications (e.g. Inverter production: `0 .. 10kW`, Smart Meter power balance: `-10 .. +10kW`). Corrupted samples or outliers (out-of-bound sensor glitches) are replaced using a combination of **linear interpolation** and forward-fill logic.
-- **Virtual Metering**: The pipeline derives the building's absolute power consumption using a domain formula applied to clean metrics:  
-  $$\text{Consumption} = \text{Production} + \text{Import} - \text{Export}$$
-- **Monotonicity Enforcement**: Additional validation prevents negative data spikes in cumulative energy measurements caused by inverter reboots, communication failures, or hardware resets.
+### 🥈 2. Silver layer: cleaning and validation (`silver_layer.py`)
 
-### 🥇 3. Gold Layer (Business Insights & Feature Engineering)
+- **Incremental loading:** each table has its own watermark (last processed minute). Every run
+  re-processes the last 15 minutes and continues filters from the last clean value, which makes the
+  pipeline robust to irregular GitHub Actions schedules and late data.
+- **1-minute grid:** every series gets a value for every minute (interpolation for power, previous
+  valid value for counters and state of charge).
+- **Validation:** physical ranges per device, rolling-median spike filter, state-of-charge step filter
+  (max. 2 pp/min), non-decreasing daily counters with midnight reset detection (the inverter and
+  the controller reset their counters a few minutes apart).
+- **Virtual metering:** building consumption is derived from clean data:
+  `consumption = production + import − export`
+  (power: `(activePower − chargeDischargePower) − powerBalance`).
 
-This layer is decoupled into two specialized micro-services:
+Full rules, parameters and known limitations: [rules/silver_layer_data_cleaning_rules.md](rules/silver_layer_data_cleaning_rules.md).
 
-A. `gold_aggregator.py`:
-Resamples high-resolution telemetry into **clock-aligned 1-hour intervals**, creating clean data structures optimized for visualizations and Bussiness Inteligence workloads.
+### 🥇 3. Gold layer: business metrics
 
-B. `gold_battery_sim.py` - **Digital Twin Engine**: implements a Digital Twin simulation of a virtual 10 kWh Energy Storage System (ESS).
+**`gold_aggregator.py`**: clock-aligned hourly buckets (labelled with the start of the hour):
 
-Based on measured energy flows, the engine computes simulated energy behavior as if a physical battery system were installed.
-The simulation dynamically modifies grid interaction metrics according to the virtual battery state:
+- `power_hourly`: mean power per hour (daily peak power taken at the end of the hour).
+- `energy_hourly`: energy per hour as the sum of per-minute counter increments. Midnight resets are
+  handled per minute, so no energy is lost in the reset hour; consumption is computed from the
+  increments of production, import and export.
+- `battery_soc_hourly`: state of charge at the end of each hour.
 
-- export_simulated is reduced while surplus PV energy charges the battery (stored_energy increases)
-- import_simulated is reduced while the battery discharges to support local consumption (stored_energy decreases)
-- core to the primary bussiness objective, the engine calculates simulated daily financial savings generated by the virtual Energy Storage System (ESS) model:  
-  $$\text{Daily Savings} = (\text{Import} - \text{Simulated Import}) * \text{Rate per kWh}$$
+**`gold_energy_savings.py`**: hourly savings in PLN (`savings_hourly`):
 
-The engine retrieves previous application state (stored energy and cumulative simulated counters) from InfluxDB before starting each stateful iteration cycle, to **eliminate the "Cold Start" state loss problem** inherent to stateless GitHub Actions runners.
+$$\text{Self-consumption savings} = (\text{consumption} - \text{import}) \times \text{tariff price}$$
+$$\text{Export revenue} = \sum_{\text{minutes}} \text{export} \times \max(\text{RCE}, 0) \times 1.23$$
 
-### 🗄️ 4. Long-Term Data Archive (Cold Storage)
+- `consumption − import` is the inverter's AC energy used on site (direct PV plus battery discharge),
+  so the battery needs no separate term; the formula assumes the battery charges from PV only.
+- The tariff price is a flat G11 rate (`IMPORTED_ENERGY_PRICE`). Export revenue follows net-billing:
+  negative prices earn nothing and RCE is multiplied by 1.23 for the prosumer deposit.
 
-`gold_daily_archive.py` is executed as a separate YAML workflow - scheduled cron job runs daily at **00:05 UTC** to save aggegated energy values from the previous day (as well as daily savings calculated by the ESS Digital Twin simulation) into a single summary record and appends it to a flat Git-tracked archive file: `data/daily_ems_report.csv`. The workflow then performs fully automated Git commit and push operations, creating a lightweight long-term cold-storage mechanism with cloud-based data and built-in versioning.
+### 💾 4. Long-term archive (`gold_daily_archive.py`)
 
-### 📊 5. Analytics - Grafana Cloud EMS Dashboard
+A daily workflow (00:05 UTC) aggregates the previous **local** day (Europe/Warsaw, DST-aware) into one
+row of [data/daily_ems_report.csv](data/daily_ems_report.csv), then commits and pushes it. This bypasses
+the 30-day retention of the free InfluxDB tier at zero cost.
 
-To provide intuitive operational insights, the system integrates a cloud-hosted EMS dashboard built on Grafana Cloud.
+Columns: `date`, `production_kwh`, `import_kwh`, `export_kwh`, `consumption_kwh`, `battery_charge_kwh`,
+`battery_discharge_kwh`, `daily_savings_pln`, `daily_irradiation` (sum of 1-minute sensor readings,
+linearly interpolated over gaps).
 
-Energy and power-balance telemetry is retrieved from InfluxDB using the native **influxdb** data source plugin, while long-term financial and historical analytics are loaded directly from the Git-tracked CSV archive using the **Infinity** plugin.
+### 📊 5. Visualisation: Grafana Cloud
 
-The dashboard combines:
+The dashboard reads Silver and Gold tables through the InfluxDB data source and the CSV archive through
+the Infinity plugin. It shows power balance, PV production, stored battery energy, hourly energy flows,
+export prices, daily totals and cumulative savings. The dashboard definition is version-controlled as
+JSON ([src/grafana_EMS_dashboard.json](src/grafana_EMS_dashboard.json), _dashboard as code_).
 
-- real-time power telemetry
-<p align="center">
-  <img src="img/power_balance.JPG" alt="EMS Dashboard if Grafana" width="80%">
-</p>
+## 📁 Repository structure
 
-- energy flow analytics
-<p align="center">
-  <img src="img/pv_production.JPG" alt="EMS Dashboard if Grafana" width="43%">
-  <img src="img/import_export_consumption.JPG" alt="EMS Dashboard if Grafana" width="55%">
-</p>
+```text
+├── .github/workflows/
+│   ├── ems_pipeline.yml        # every 5 min: Silver → Gold → RCE prices → savings
+│   └── daily_archive.yml       # daily: archive row + git commit
+├── src/
+│   ├── config.py               # environment configuration
+│   ├── bronze_price_rce.py     # RCE prices from the PSE API
+│   ├── silver_layer.py         # cleaning and validation
+│   ├── gold_aggregator.py      # hourly aggregates
+│   ├── gold_energy_savings.py  # hourly savings in PLN
+│   ├── gold_daily_archive.py   # daily CSV archive
+│   └── grafana_EMS_dashboard.json
+├── rules/                      # data cleaning specification
+├── data/daily_ems_report.csv   # long-term archive
+└── future updates/             # planned changes
+```
 
-- ESS Digital Twin simulation metrics
-<p align="center">
-  <img src="img/stored_energy.JPG" alt="EMS Dashboard if Grafana" width="48%">
-  <img src="img/import_import_simulated.JPG" alt="EMS Dashboard if Grafana" width="48%">
-</p>
+## ⚙️ Setup
 
-- cumulative financial savings projections
-<p align="center">
-  <img src="img/total_savings.JPG" alt="EMS Dashboard if Grafana" width="80%">
-</p>
-To enforce GitOps principles and ensure full infrastructure reproducibility (**Dashboard as Code**), the complete dashboard configuration is version-controlled and stored as a JSON definition within the `/src` directory of the repository.
+1. Create an InfluxDB 3 Cloud Serverless database (bucket) and a token with read/write access.
+2. Add repository secrets (_Settings → Secrets and variables → Actions_): `INFLUX_HOST`, `INFLUX_TOKEN`,
+   `INFLUX_DATABASE` and optionally `INFLUX_ORG`.
+3. Point the edge gateway at the same database (Line Protocol, tags `device` and `measurement_type`,
+   field `value`).
+4. Import `src/grafana_EMS_dashboard.json` into Grafana and select your data sources.
 
-A publicly accessible live dashboard is available here:
+Local run (Python 3.12):
 
-👉 **[Grafana Cloud EMS Dashboard](https://stanzolnierczyk.grafana.net/public-dashboards/8944e607f33d4e4a9fdd7d765f767c40)**
+```bash
+pip install -r requirements.txt
+cp .env.example .env            # fill in the token
+python src/silver_layer.py      # or any other stage
+```
 
-<!-- zamiast tego widoku dashboardu dodać pojedyńcze wykresy z wyjaśnieniami -->
+## 🚧 Limitations and roadmap
 
----
+- **Data quality:** known limitations of the cleaning rules (e.g. in-range corrupted power readings)
+  are listed in the [rules specification](rules/silver_layer_data_cleaning_rules.md#8-known-limitations).
+- **Grafana queries** still use Flux; migration to SQL is described in
+  [future updates/Grafana_FluxToSQL.md](future%20updates/Grafana_FluxToSQL.md).
+- **Edge resilience:** HTTP POST has no local buffer; MQTT with QoS 1/2 and an edge broker would prevent
+  data loss during internet outages.
+- **Orchestration:** GitHub Actions cron runs can be delayed; production deployments would use a
+  dedicated scheduler (e.g. Airflow, Prefect) and compute environment.
+- **Storage:** the Git-tracked CSV could be replaced by object storage (e.g. S3 with Delta/Iceberg tables).
+- **Alerting:** automatic alerts on abnormal behaviour (e.g. battery charging from the grid, missing data).
 
-## 🚀 Production Scaling, Challenges & Future Improvements
+## 📄 License
 
-While this data pipeline is fully functional and architecture-complete, it is intentionally scaled down and **cost-optimized for individual deployment**. To elevate this system into a mission-critical, enterprise-grade production environment, the following structural enhancements should be implemented:
-
-### 1. Edge Ingestion & Transport Resilience (MQTT Migration)
-
-- **Current State:** The Grenton HTTP POST mechanism operates on a synchronous, request-response basis, exposing the edge gateway to localized data loss if internet connectivity or the cloud API drops out.
-- **Production Improvement:** Integrate a retry logic with an exponential backoff directly at the edge layer. Ideally, migrate from REST HTTP to an asynchronous **MQTT protocol with QoS 1/2** managed by an edge broker (e.g., Eclipse Mosquitto). This introduces a local buffer ensuring guaranteed message delivery during network outages.
-
-### 2. Advanced Stream Analytics for Operational Telemetry
-
-- **Current State:** The smart meter produces high-frequency, noisy data streams (`powerBalance`) where momentary load spikes directly skew instantaneous calculations.
-- **Production Improvement:** Implement an analytical pre-processing layer using moving averages (e.g., a 10-minute rolling average) and outlier clamping directly before the Bronze layer storage. This will provide smoother trending indicators.
-
-### 3. Production Orchestration & Compute Environment
-
-- **Current State:** Python ETL pipelines run on ephemeral GitHub Actions runners triggered by basic cron schedulers. Execution latency and execution time depend heavily on GitHub infrastructure availability.
-- **Production Improvement:** Migrate data compute tasks to dedicated cloud-native environments (e.g., AWS EC2, GCP Compute Engine, or a lightweight Kubernetes pod). For enterprise scaling, the cron configuration should be replaced by a proper data orchestrator like **Apache Airflow** or **Prefect**.
-
-### 4. Enterprise-Grade Cloud Data Lake
-
-- **Current State:** Cold storage is maintained in a simple, file-based repository CSV structure to operate completely within free-tier ecosystem limitations.
-- **Production Improvement:** Replace the GitHub-hosted CSV with a cloud object store behaving as a proper **Data Lake / Delta Lake** (e.g., AWS S3 or Google Cloud Storage).
+[MIT](LICENSE)
